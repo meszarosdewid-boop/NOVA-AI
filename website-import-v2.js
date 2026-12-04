@@ -7,8 +7,9 @@ import ipaddr from "ipaddr.js";
 import { load as loadHtml } from "cheerio";
 
 // ==========================================
-// NOVA AI - WEBSITE IMPORTER V3.86.5
-// V3.86.5 keeps physical product/package weight and volume separate from sellable package contents.
+// NOVA AI - WEBSITE IMPORTER V3.86.6
+// V3.86.5 keeps physical product/package weight separate from sellable package content.
+// V3.86.6 captures 4home product-page stock, original/coupon prices and labelled specs; sold-out filtering is applied by the preview server.
 // V3.86.4 reads Grandus/Euronics detailedParameters and preserves generic product attributes.
 // Existing category/detail crawl limits, price validation, identifiers and safe merge rules are unchanged.
 // Universal product import: multilingual variant discovery, product dimensions and per-parcel package breakdown
@@ -830,12 +831,9 @@ function extractStructuredUnit(...objects) {
 
 
 // Package size is stored separately from the sales unit and reference price.
-// Only explicit sellable-content fields/labels are accepted; physical product
-// and shipping weights or capacities are never used as package quantity.
+// Only fields that explicitly describe sellable package contents are accepted.
+// Physical product/shipping weight and appliance capacity stay in physical specs.
 function extractPackageMeasure(...objects) {
-  // Only fields that explicitly describe sellable contents are accepted.
-  // Physical product weight, gross/package weight and appliance capacity/volume
-  // are handled by extractPhysicalSpecsFromStructured(), never as package quantity.
   const keys = ["netContent", "contentSize", "packageContent", "packageContents", "netQuantity", "packageQuantity"];
   for (const object of objects) {
     if (!object || typeof object !== "object") continue;
@@ -900,8 +898,8 @@ export function extractExplicitNetPackageMeasureFromText(value) {
     .trim();
   if (!text) return null;
 
-  // Accept only explicit net-content/net-volume labels. Net/product weight
-  // is a physical specification and is deliberately not a sales package size.
+  // Only explicit net-content/net-volume labels are accepted. Physical
+  // weight labels (netto váha, hmotnosť produktu, net weight) are not sales size.
   const match = text.match(/(?:netto\s*(?:obsah|objem)|net\s*(?:content|volume)|čist(?:ý|y|á|a)\s*(?:obsah|objem)|obsah\s*balenia|package\s*content|content\s*of\s*(?:the\s*)?package)\s*(?:\((kg|g|ml|l)\))?\s*[:：-]?\s*(\d+(?:[.,]\d+)?)\s*(kg|g|ml|l)?\b/i);
   if (!match) return null;
 
@@ -2605,7 +2603,7 @@ function collectProductLabelValuePairs($, root) {
   });
 
   // A label and value can be adjacent sibling spans without a common row class.
-  const labelPattern = /^(?:sku|product sku|kod produktu|kod tovaru|cislo produktu|cislo vyrobku|product code|article number|article no|item number|item no|product number|catalog(?:ue)? number|part number|p\/n|artikelnummer|kod artiklu|cislo artiklu|ean(?: ?(?:8|12|13|14))?|ean kod|kod ean|gtin(?: ?(?:8|12|13|14))?|gtin kod|ean gtin|upc|barcode|bar code|ciarovy kod|carovy kod|hmotnost|vaha|weight|net weight|product weight|hmotnost produktu|hmotnost balenia|gross weight|shipping weight|dostupnost|availability|stock status|stav skladu|skladom|stock quantity|available quantity|quantity in stock|pocet kusov skladom|mnozstvo skladom)$/;
+  const labelPattern = /^(?:sku|product sku|kod produktu|kod tovaru|cislo produktu|cislo vyrobku|product code|article number|article no|item number|item no|product number|catalog(?:ue)? number|catalogue no|katalogove cislo|identifikacne udaje vyrobku|part number|p\/n|artikelnummer|kod artiklu|cislo artiklu|znacka|brand|manufacturer|vyrobca|ean(?: ?(?:8|12|13|14))?|ean kod|kod ean|gtin(?: ?(?:8|12|13|14))?|gtin kod|ean gtin|upc|barcode|bar code|ciarovy kod|carovy kod|hmotnost|vaha|weight|net weight|product weight|hmotnost produktu|hmotnost balenia|gross weight|shipping weight|dostupnost|availability|stock status|stav skladu|skladom|stock quantity|available quantity|quantity in stock|pocet kusov skladom|mnozstvo skladom)$/;
   root.find("th,dt,strong,b,label,span,[class*='label' i],[class*='name' i]").slice(0, 2500).each((_, element) => {
     const node = $(element);
     const label = cleanText(node.text(), 90);
@@ -2672,6 +2670,10 @@ function extractCurrentProductPageAttributes($, pageUrl, productArea = null) {
     "meta[name='barcode']", "meta[property='product:gtin13']", "meta[property='product:ean']", "meta[name='product:ean']"
   ]), "gtin");
   let mpn = readFirst(["[itemprop='mpn']", "meta[name='mpn']", "meta[property='product:mpn']"]);
+  let brand = null;
+  // 4home product pages can contain recommendation-card data attributes;
+  // prefer the explicitly labelled brand/catalogue rows from the main specs.
+  let productId = null;
 
   let availabilityRaw = readFirst([
     "[itemprop='availability']", "[data-availability]", "[data-stock-status]",
@@ -2703,6 +2705,10 @@ function extractCurrentProductPageAttributes($, pageUrl, productArea = null) {
       gtin = normalizeIdentifierValue(pair.value, "gtin");
     }
     if (!mpn && /^(?:mpn|manufacturer part number|vyrobne cislo|cislo dielu)$/.test(label)) mpn = cleanText(pair.value, 120);
+    if (!brand && /^(?:znacka|brand|manufacturer|vyrobca)$/.test(label)) brand = cleanText(pair.value, 120);
+    if (!productId && /^(?:katalogove cislo|catalogue number|catalog number|catalogue no|identifikacne udaje vyrobku)$/.test(label)) {
+      productId = cleanText(pair.value, 120);
+    }
 
     const isAvailabilityLabel = /^(?:dostupnost|availability|stock status|stav skladu|stav zasob|skladom)$/.test(label);
     // Visible PDP stock copy is more useful than a generic Schema.org URI;
@@ -2754,6 +2760,14 @@ function extractCurrentProductPageAttributes($, pageUrl, productArea = null) {
   // not expose a separate status string; zero means out of stock, positive means
   // stock exists. A status without a count is never converted into a quantity.
   if (!availabilityRaw && stockQuantity != null) availabilityRaw = stockQuantity > 0 ? "Skladom" : "Nedostupné";
+  if (!productId) {
+    const rootText = cleanText(root.text(), 30000);
+    const productIdMatch = rootText.match(/(?:katal[oó]gov[eé]\s+č[ií]slo|identifikačn[eé]\s+údaje\s+v[ýy]robku|catalog(?:ue)?\s+number)\s*:?\s*([A-Z0-9][A-Z0-9._\/-]{2,})/i);
+    if (productIdMatch) productId = cleanText(productIdMatch[1], 120);
+  }
+  if (brand) brand = cleanText(brand, 120);
+  if (productId) productId = cleanText(productId, 120);
+
   const availabilityInfo = normalizeAvailabilityStatus(availabilityRaw);
   const physicalSpecs = extractPhysicalSpecsFromDom($, root);
   for (const pair of pairs) {
@@ -2771,6 +2785,8 @@ function extractCurrentProductPageAttributes($, pageUrl, productArea = null) {
     ...(sku ? { sku } : {}),
     ...(gtin ? { gtin } : {}),
     ...(mpn ? { mpn } : {}),
+    ...(brand ? { brand } : {}),
+    ...(productId ? { productId } : {}),
     ...(productAttributes.length ? { productAttributes } : {}),
     ...physicalSpecs,
     ...(availabilityInfo ? {
@@ -4033,6 +4049,7 @@ export function selectPrimaryCurrencyPrice(value) {
   }
   const hasReferencePrice = candidates.some(item => item.referencePrice);
   const unitPriceCandidates = candidates.filter(item => item.unitReferencePrice && !item.couponPrice);
+  const couponCandidates = candidates.filter(item => item.couponPrice && !item.unitReferencePrice);
   const ordinary = candidates.filter(item => !item.couponPrice && !item.referencePrice && !item.unitReferencePrice);
   const pool = ordinary;
   if (!pool.length) return null;
@@ -4040,7 +4057,8 @@ export function selectPrimaryCurrencyPrice(value) {
   return {
     ...pool[pool.length - 1],
     hasReferencePrice,
-    couponPriceDetected: candidates.some(item => item.couponPrice),
+    couponPriceDetected: couponCandidates.length > 0,
+    couponAmount: couponCandidates.length ? couponCandidates[couponCandidates.length - 1].price : null,
     unitPrice: unitCandidate?.price ?? null,
     unitPriceUnit: unitCandidate?.unitPriceUnit || null,
     priceBasis: unitCandidate ? "package-and-unit-reference" : "package-price"
@@ -5461,22 +5479,141 @@ function deduplicateProducts(products) {
   return result;
 }
 
+function get4homePrimaryPurchaseScope($) {
+  const titleNode = getPrimaryProductTitleNode($);
+  if (!titleNode || !titleNode.length) return $();
+
+  let current = titleNode;
+  let priceScope = null;
+  for (let depth = 0; current.length && depth < 14; depth++, current = current.parent()) {
+    const text = cleanText(current.text(), 12000);
+    if (!text || text.length > 12000) continue;
+    // Remember the closest title-containing price scope as a safe fallback,
+    // but prefer a compact scope that also contains an explicit stock phrase.
+    if (!priceScope && (current.find("del,s,strike,.cupon-info,.normal-price,.price-old").length || /\d[\d ,.]*\s*(?:€|EUR)/i.test(text))) {
+      priceScope = current;
+    }
+    if (/(?:vypredan|skladom\s+\d+\s*ks|\bskladom\b|\bna sklade\b)/i.test(text)) return current;
+  }
+  // Do not fall back to the whole body: it can contain recommendations with
+  // a different stock status. Unknown availability must remain unknown.
+  return priceScope || titleNode.parent() || titleNode;
+}
+
+function read4homeVisibleAvailability(scope) {
+  if (!scope || !scope.length) return null;
+  const text = cleanText(scope.text(), 12000);
+  if (!text) return null;
+  const soldOut = text.match(/vypredan[eé]?/i);
+  if (soldOut) return "Vypredané";
+  const inStock = text.match(/(?:skladom\s+\d{1,7}\s*ks(?:\s+a\s+viac)?|skladom|na sklade(?:\s+\d{1,7}\s*ks)?|in stock(?:\s+\d{1,7})?)/i);
+  return inStock ? cleanText(inStock[0], 120) : null;
+}
+
+function enrich4homePrimaryProductFacts($, pageUrl, products) {
+  let parsed;
+  try { parsed = new URL(pageUrl); } catch { return products; }
+  if (!/(^|\.)4home\.sk$/i.test(parsed.hostname) || !Array.isArray(products) || !products.length ||
+      /\/(?:ulozny-nabytok|kategoria|category|categories|kolekcia|collection|collections|catalog|catalogue)(?:\/|$)/i.test(parsed.pathname)) {
+    return products;
+  }
+
+  const titleNode = getPrimaryProductTitleNode($);
+  const heading = normalizeProductName(titleNode.text() || "");
+  const pageIdentity = normalizeProductUrl(pageUrl);
+  if (!heading) return products;
+  const headingTokens = heading.split(/\s+/).filter(token => token.length > 1);
+  const exactUrlMatches = [];
+  const titleMatches = [];
+  products.forEach((product, index) => {
+    const productUrl = normalizeProductUrl(product.url || product.sourceUrl || "");
+    const productName = normalizeProductName(product.name || "");
+    const tokens = new Set(productName.split(/\s+/).filter(token => token.length > 1));
+    const overlap = headingTokens.length ? headingTokens.filter(token => tokens.has(token)).length / headingTokens.length : 0;
+    if (productUrl && productUrl === pageIdentity) exactUrlMatches.push(index);
+    else if (productName && (overlap >= 0.5 || productName.includes(heading) || heading.includes(productName))) titleMatches.push(index);
+  });
+  // Only enrich one unambiguous current page product. Never copy the selected
+  // size's stock/price facts onto several sibling variants sharing one URL.
+  const matchingIndexes = exactUrlMatches.length === 1
+    ? exactUrlMatches
+    : exactUrlMatches.length > 1
+      ? []
+      : titleMatches.length === 1
+        ? titleMatches
+        : products.length === 1
+          ? [0]
+          : [];
+  if (!matchingIndexes.length) return products;
+
+  const scope = get4homePrimaryPurchaseScope($);
+  const pageAttributes = extractCurrentProductPageAttributes($, pageUrl, $("body"));
+  const visibleAvailability = read4homeVisibleAvailability(scope);
+  const availabilityInfo = normalizeAvailabilityStatus(visibleAvailability || pageAttributes.availabilityText || pageAttributes.availability || "");
+  const scopeText = cleanText(scope.text(), 12000);
+  const parsedPrices = selectPrimaryCurrencyPrice(scopeText);
+  const couponNode = scope.find(".cupon-info .price-new, .product-price .price-new, .price-new").first();
+  const couponNodePrice = selectPrimaryCurrencyPrice(couponNode.text());
+  const currentPrice = Number(products[matchingIndexes[0]]?.price);
+  const struckPrices = scope.find("del,s,strike").toArray()
+    .map(node => selectPrimaryCurrencyPrice($(node).text()))
+    .filter(item => item && Number.isFinite(item.price) && item.price > 0)
+    .map(item => item.price);
+  const originalPrice = struckPrices.filter(price => !Number.isFinite(currentPrice) || price > currentPrice + 0.009)
+    .sort((a, b) => b - a)[0] ?? null;
+  const couponPriceValue = parsedPrices?.couponAmount ?? couponNodePrice?.price ?? null;
+  const couponPrice = couponPriceValue != null && Number.isFinite(Number(couponPriceValue)) && Number(couponPriceValue) > 0
+    ? Number(couponPriceValue)
+    : null;
+
+  return products.map((product, index) => {
+    if (!matchingIndexes.includes(index)) return product;
+    const productPrice = Number(product.price);
+    const isDiscounted = originalPrice != null && Number.isFinite(productPrice) && originalPrice > productPrice + 0.009;
+    return {
+      ...product,
+      ...(pageAttributes.brand && !product.brand ? { brand: pageAttributes.brand } : {}),
+      ...(pageAttributes.productId && !product.productId ? { productId: pageAttributes.productId } : {}),
+      ...(pageAttributes.sku && !product.sku ? { sku: pageAttributes.sku } : {}),
+      ...(pageAttributes.gtin && !product.gtin ? { gtin: pageAttributes.gtin } : {}),
+      ...(pageAttributes.mpn && !product.mpn ? { mpn: pageAttributes.mpn } : {}),
+      ...(pageAttributes.productAttributes?.length ? {
+        productAttributes: mergeProductAttributes(product.productAttributes, pageAttributes.productAttributes)
+      } : {}),
+      ...mergePhysicalSpecFields(product, pageAttributes),
+      ...(availabilityInfo ? {
+        availability: availabilityInfo.availability,
+        availabilityText: availabilityInfo.availabilityText || visibleAvailability || availabilityInfo.availability,
+        availabilitySource: visibleAvailability ? "dom:4home-primary-purchase-status" : (pageAttributes.availabilitySource || "dom:4home-product-attributes")
+      } : {}),
+      ...(originalPrice != null ? { originalPrice } : {}),
+      ...(couponPrice != null ? { couponPrice } : {}),
+      ...(couponPrice != null || product.couponPriceDetected ? { couponPriceDetected: true } : {}),
+      ...(isDiscounted ? { priceType: "akciová cena bez kupónu", priceReference: originalPrice } : {})
+    };
+  });
+}
+
 function extract4homeDetailProduct($, pageUrl) {
   const name = cleanText($("h1").first().text() || $("meta[property='og:title']").attr("content") || $("title").first().text(), 300);
   if (!name || !isLikelyRealProductName(name)) return [];
 
-  // Current 4home product detail template: .price-old is the regular gross
-  // selling price; .price-new inside .cupon-info is the coupon-only price.
-  // Keep these separate and never import the coupon amount as the catalog price.
-  const regularNode = $(".product-price .price-old, .product-detail .price-old, .price-old").first();
-  const fallbackNode = $(".pricing-wrap .normal-price .priceValue, .product-price [itemprop='price'], [itemprop='price']").first();
-  const regularText = cleanText(regularNode.text() || fallbackNode.attr("content") || fallbackNode.attr("data-price") || fallbackNode.text(), 160);
-  const regular = selectPrimaryCurrencyPrice(regularText);
+  // The current selling price is read only inside the main product purchase
+  // scope. Recommendation cards may also contain prices/coupons and must never
+  // supply the selected product's values.
+  const purchaseScope = get4homePrimaryPurchaseScope($);
+  const regularNode = purchaseScope.find(".pricing-wrap .normal-price .priceValue, .pricing-wrap .normal-price strong.priceValue, .pricing-wrap .normal-price, .product-price [itemprop='price'], [itemprop='price']").first();
+  const fallbackNode = purchaseScope.find(".product-price .price-old, .product-detail .price-old, .price-old").first();
+  const regularText = cleanText(regularNode.text() || regularNode.attr("content") || regularNode.attr("data-price") || fallbackNode.text(), 160);
+  const regular = selectPrimaryCurrencyPrice(regularText) || selectPrimaryCurrencyPrice(purchaseScope.text());
   if (!regular || !Number.isFinite(regular.price) || regular.price <= 0) return [];
 
-  const couponNode = $(".cupon-info .price-new, .product-price .price-new, .price-new").first();
-  const coupon = selectPrimaryCurrencyPrice(couponNode.text());
-  const stock = cleanText($(".product-availability .availability-text, .availability-text").first().text(), 120);
+  const priceSummary = selectPrimaryCurrencyPrice(purchaseScope.text());
+  const couponNode = purchaseScope.find(".cupon-info .price-new, .product-price .price-new, .price-new").first();
+  const couponNodePrice = selectPrimaryCurrencyPrice(couponNode.text());
+  const couponAmount = priceSummary?.couponAmount ?? couponNodePrice?.price ?? null;
+  const coupon = couponAmount != null ? { price: couponAmount } : null;
+  const stock = read4homeVisibleAvailability(purchaseScope) || cleanText(purchaseScope.find(".product-availability .availability-text, .availability-text").first().text(), 120);
   const imageNode = $(".product-detail img, .product-main-info img, meta[property='og:image']").first();
   const rawImage = imageNode.attr("content") || imageNode.attr("src") || imageNode.attr("data-src") || imageNode.attr("data-lazy-src");
   let image = null;
@@ -5487,16 +5624,20 @@ function extract4homeDetailProduct($, pageUrl) {
     price: regular.price,
     currency: regular.currency || "EUR",
     priceType: regular.hasReferencePrice ? "akciová cena bez kupónu" : "bežná predajná cena",
-    couponPriceDetected: Boolean(coupon || $(".cupon-info").length),
+    couponPriceDetected: Boolean(coupon || priceSummary?.couponPriceDetected || $(".cupon-info").length),
     ...(coupon ? { couponPrice: coupon.price } : {}),
     availability: stock || null,
     url: pageUrl,
     image,
     ...extractPhysicalSpecsFromDom($, $("main").first().length ? $("main").first() : $("body")),
     source: "4home-detail-fast-v333",
-    productId: $("[data-product-id]").first().attr("data-product-id") || $("[data-productinfo]").first().attr("data-product-id") || null
+    // The current product ID is recovered from the labelled catalogue-number
+    // row by extractCurrentProductPageAttributes. A page-wide data-product-id
+    // can belong to a recommendation card, so do not trust it here.
+    productId: null
   };
-  return sizeLinks.length >= 2 ? [applyDetectedSizeVariant(product, sizeLinks)] : [product];
+  const variantProduct = sizeLinks.length >= 2 ? applyDetectedSizeVariant(product, sizeLinks) : product;
+  return enrich4homePrimaryProductFacts($, pageUrl, [variantProduct]);
 }
 
 // Astro product pages can render their purchase panel inside <astro-island>
@@ -5809,10 +5950,11 @@ export function extractProductsFromHtml(html, pageUrl, existingRoot = null) {
   // separate nodes. Normalize every extracted representation to the normal
   // price node so JSON-LD cannot accidentally override it with a coupon value.
   if (!is4homeListing && /(^|\.)4home\.sk$/i.test(new URL(pageUrl).hostname)) {
-    const normalPriceNode = $(".pricing-wrap .normal-price .priceValue, .pricing-wrap .normal-price strong.priceValue, .pricing-wrap .normal-price").first();
+    const purchaseScope = get4homePrimaryPurchaseScope($);
+    const normalPriceNode = purchaseScope.find(".pricing-wrap .normal-price .priceValue, .pricing-wrap .normal-price strong.priceValue, .pricing-wrap .normal-price").first();
     const normalPriceCandidate = selectPrimaryCurrencyPrice(normalPriceNode.text());
     if (normalPriceCandidate && products.length) {
-      const hasCouponPrice = $(".pricing-wrap .cupon-info").length > 0;
+      const hasCouponPrice = purchaseScope.find(".pricing-wrap .cupon-info, .cupon-info").length > 0;
       products = products.map(product => ({
         ...product,
         price: normalPriceCandidate.price,
@@ -5821,6 +5963,10 @@ export function extractProductsFromHtml(html, pageUrl, existingRoot = null) {
         couponPriceDetected: hasCouponPrice || Boolean(product.couponPriceDetected)
       }));
     }
+  }
+
+  if (is4homeHost && !is4homeListing && !isCategoryPath) {
+    products = enrich4homePrimaryProductFacts($, pageUrl, products);
   }
 
   const sizeVariantLinks = extractSizeVariantLinks($, pageUrl);
@@ -7692,8 +7838,22 @@ export async function crawlWebsite(inputUrl, options = {}) {
             .map(product => product.url)
             .slice(0, FOURHOME_MAX_VARIANT_PARENT_PAGES)
         : [];
+      const admittedVariantParentLinks = [];
       for (const variantParentUrl of variantParentLinks) {
-        discoveredProductUrls.add(normalizeProductUrl(variantParentUrl));
+        const registration = registerCategoryProductDetailCandidate(
+          variantParentUrl,
+          candidateProductDetailUrls,
+          skippedProductDetailUrls,
+          MAX_CATEGORY_DETAIL_PAGES
+        );
+        if (registration.status === "limit") {
+          productDetailLimitReached = true;
+          continue;
+        }
+        if (registration.url) {
+          discoveredProductUrls.add(registration.url);
+          admittedVariantParentLinks.push(registration.url);
+        }
       }
 
       // Universal category -> product-detail discovery. All product URLs
@@ -7726,9 +7886,11 @@ export async function crawlWebsite(inputUrl, options = {}) {
           // size-variant selector, never colour siblings/recommendations.
           ? linkInfo.variantLinks
           : isCategoryScopedCrawl
-            ? [...paginationLinks, ...variantParentLinks, ...genericDetailLinks]
+            ? [...paginationLinks, ...admittedVariantParentLinks, ...genericDetailLinks]
             : linkInfo.links;
-      const genericDetailCrawlUrls = new Set(genericDetailLinks.map(normalizeCrawlPageUrl));
+      // 4home's clean product slugs do not contain /product/ or .html. Their
+      // explicit variant-parent discovery is nevertheless a real detail crawl.
+      const genericDetailCrawlUrls = new Set([...genericDetailLinks, ...admittedVariantParentLinks].map(normalizeCrawlPageUrl));
 
       for (const rawLink of links) {
         const link = normalizeCrawlPageUrl(rawLink);
@@ -7828,7 +7990,7 @@ export async function crawlWebsite(inputUrl, options = {}) {
   }));
 
   const diagnostics = {
-    importerVersion: "V3.86.5",
+    importerVersion: "V3.86.6",
     errorDetails: errors.slice(0, 10),
     productDetailCandidatesDiscovered: candidateProductDetailUrls.size + skippedProductDetailUrls.size,
     productDetailCandidatesAdmitted: candidateProductDetailUrls.size,
