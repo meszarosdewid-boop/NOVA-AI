@@ -1,6 +1,13 @@
 // NOVA AI - stable website-product identity grouping
 // Groups listing and product-detail extraction records without collapsing variants.
 
+
+export function isExplicitlyOutOfStock(item) {
+  const values = [item?.availability, item?.availabilityText]
+    .map(value => String(value || "").trim().toLowerCase());
+  return values.some(value => /(?:outofstock|out of stock|sold out|soldout|unavailable|not available|discontinued|vypredan|nedostupn|nie je skladom|moment[aá]lne nedostup)/i.test(value));
+}
+
 function normalizeIdentifier(value) {
   return String(value ?? "")
     .normalize("NFKC")
@@ -93,14 +100,23 @@ function getPathname(value) {
 
 function isCategoryListingRecord(item) {
   if (!item || item.detailPageVisited === true) return false;
-  const pathname = getPathname(item.url || item.sourceUrl || item.pageUrl);
-  return /\/(?:kategoria|category|categories|kolekcia|collection|collections|catalog|catalogue)(?:\/|$)/i.test(pathname);
+  // The crawler explicitly sets listingPageUrl on records extracted from a
+  // listing page. Some shops (notably 4home) use clean category slugs without
+  // a /category/ segment, so the explicit crawl metadata is authoritative.
+  if (String(item.listingPageUrl || "").trim()) return true;
+  const listingPath = getPathname(item.pageUrl || item.sourcePageUrl);
+  const itemPath = getPathname(item.url || item.sourceUrl);
+  const isCategoryPath = pathname => /\/(?:kategoria|category|categories|kolekcia|collection|collections|catalog|catalogue)(?:\/|$)/i.test(pathname);
+  return isCategoryPath(listingPath) || isCategoryPath(itemPath);
 }
 
 function isVisitedProductDetailRecord(item) {
   if (!item || item.detailPageVisited !== true) return false;
   const pathname = getPathname(item.url || item.sourceUrl || item.pageUrl);
-  return /\/(?:produkt|product|item|detail|p)(?:\/|$)/i.test(pathname) || /\.html?$/i.test(pathname);
+  if (/\/(?:kategoria|category|categories|kolekcia|collection|collections|catalog|catalogue)(?:\/|$)/i.test(pathname)) return false;
+  // The crawler's explicit flag is authoritative. Many shops (including
+  // 4home) use clean product slugs rather than /product/ or .html paths.
+  return true;
 }
 
 function detailUrlSlugMatchesName(item) {
@@ -280,6 +296,70 @@ export function groupImportProductsByIdentity(records) {
     .map(group => group.sort((a, b) => a.index - b.index).map(entry => entry.item));
 }
 
+/** Returns true when a listing title is only the manufacturer's brand. */
+export function isBrandOnlyProductName(name, brand) {
+  const normalizedName = normalizeName(name);
+  const normalizedBrand = normalizeName(brand);
+  return Boolean(normalizedName && normalizedBrand && normalizedName === normalizedBrand);
+}
+
+/**
+ * Build a compact, non-mutating diagnostic record for products rejected only
+ * because their title is not safe to import (for example, the title equals
+ * the brand). This intentionally does not invent or promote a product name.
+ */
+export function summarizeRejectedImportNameRecords(records, isAcceptedName = () => false) {
+  const scalar = (value, max = 180) => {
+    if (value == null || typeof value === "object") return null;
+    const text = String(value).replace(/\s+/g, " ").trim();
+    return text ? text.slice(0, max) : null;
+  };
+  const first = (item, keys, max = 180) => {
+    for (const key of keys) {
+      const value = scalar(item?.[key], max);
+      if (value) return value;
+    }
+    return null;
+  };
+  const modelKeys = [
+    "model", "modelName", "model_name", "modelNumber", "model_number",
+    "manufacturerModel", "manufacturerModelNumber", "mpn",
+    "manufacturerPartNumber", "manufacturer_part_number"
+  ];
+  const productTypeKeys = ["productType", "product_type", "categoryName", "category"];
+
+  return (Array.isArray(records) ? records : [])
+    .filter(item => item && typeof item === "object" && !isAcceptedName(item))
+    .slice(0, 100)
+    .map(item => {
+      const name = scalar(item.name);
+      const brand = scalar(item.brand);
+      const modelCandidates = Object.fromEntries(modelKeys
+        .map(key => [key, scalar(item[key], 120)])
+        .filter(([, value]) => value));
+      const identifiers = {
+        sku: first(item, ["sku", "SKU", "articleNumber", "article_number", "itemNumber", "item_number"]),
+        gtin: first(item, ["gtin", "ean", "ean13", "barcode", "gtin13", "gtin14"]),
+        mpn: first(item, ["mpn", "MPN", "manufacturerPartNumber", "manufacturer_part_number"]),
+        productId: first(item, ["productId", "productID", "product_id", "itemId", "item_id", "id"])
+      };
+      return {
+        reason: isBrandOnlyProductName(name, brand) ? "brand-only-name" : "invalid-name",
+        name,
+        brand,
+        price: Number.isFinite(Number(item.price)) ? Number(item.price) : null,
+        currency: scalar(item.currency, 12),
+        ...identifiers,
+        modelCandidates,
+        productTypeCandidate: first(item, productTypeKeys),
+        descriptionCandidate: first(item, ["description", "shortDescription", "short_description"], 350),
+        source: scalar(item.source, 100),
+        sourceUrl: first(item, ["sourceUrl", "url", "pageUrl"], 500),
+        detailPageVisited: item.detailPageVisited === true,
+        hasStrongIdentifier: Boolean(identifiers.gtin || identifiers.sku || identifiers.mpn || identifiers.productId)
+      };
+    });
+}
 
 
 /**
@@ -398,70 +478,3 @@ export function applyVerifiedProductNameOverrides(records, config = {}) {
     appliedRecordCount: exactMatches.length + propagatedRecordCount
   };
 }
-
-
-/** Returns true when a listing title is only the manufacturer's brand. */
-export function isBrandOnlyProductName(name, brand) {
-  const normalizedName = normalizeName(name);
-  const normalizedBrand = normalizeName(brand);
-  return Boolean(normalizedName && normalizedBrand && normalizedName === normalizedBrand);
-}
-
-/**
- * Build a compact, non-mutating diagnostic record for products rejected only
- * because their title is not safe to import (for example, the title equals
- * the brand). This intentionally does not invent or promote a product name.
- */
-export function summarizeRejectedImportNameRecords(records, isAcceptedName = () => false) {
-  const scalar = (value, max = 180) => {
-    if (value == null || typeof value === "object") return null;
-    const text = String(value).replace(/\s+/g, " ").trim();
-    return text ? text.slice(0, max) : null;
-  };
-  const first = (item, keys, max = 180) => {
-    for (const key of keys) {
-      const value = scalar(item?.[key], max);
-      if (value) return value;
-    }
-    return null;
-  };
-  const modelKeys = [
-    "model", "modelName", "model_name", "modelNumber", "model_number",
-    "manufacturerModel", "manufacturerModelNumber", "mpn",
-    "manufacturerPartNumber", "manufacturer_part_number"
-  ];
-  const productTypeKeys = ["productType", "product_type", "categoryName", "category"];
-
-  return (Array.isArray(records) ? records : [])
-    .filter(item => item && typeof item === "object" && !isAcceptedName(item))
-    .slice(0, 100)
-    .map(item => {
-      const name = scalar(item.name);
-      const brand = scalar(item.brand);
-      const modelCandidates = Object.fromEntries(modelKeys
-        .map(key => [key, scalar(item[key], 120)])
-        .filter(([, value]) => value));
-      const identifiers = {
-        sku: first(item, ["sku", "SKU", "articleNumber", "article_number", "itemNumber", "item_number"]),
-        gtin: first(item, ["gtin", "ean", "ean13", "barcode", "gtin13", "gtin14"]),
-        mpn: first(item, ["mpn", "MPN", "manufacturerPartNumber", "manufacturer_part_number"]),
-        productId: first(item, ["productId", "productID", "product_id", "itemId", "item_id", "id"])
-      };
-      return {
-        reason: isBrandOnlyProductName(name, brand) ? "brand-only-name" : "invalid-name",
-        name,
-        brand,
-        price: Number.isFinite(Number(item.price)) ? Number(item.price) : null,
-        currency: scalar(item.currency, 12),
-        ...identifiers,
-        modelCandidates,
-        productTypeCandidate: first(item, productTypeKeys),
-        descriptionCandidate: first(item, ["description", "shortDescription", "short_description"], 350),
-        source: scalar(item.source, 100),
-        sourceUrl: first(item, ["sourceUrl", "url", "pageUrl"], 500),
-        detailPageVisited: item.detailPageVisited === true,
-        hasStrongIdentifier: Boolean(identifiers.gtin || identifiers.sku || identifiers.mpn || identifiers.productId)
-      };
-    });
-}
-
